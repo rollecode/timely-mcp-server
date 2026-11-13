@@ -1,10 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const DIR = import.meta.dirname;
 const ENV_PATH = resolve(DIR, ".env");
 const TOKENS_PATH = process.env.TIMELY_TOKENS_PATH || resolve(DIR, ".tokens.json");
-const TIMELY_BASE = "https://api.timelyapp.com/1.1";
+const TIMELY_BASE = `${process.env.TIMELY_BASE ?? "https://api.timelyapp.com"}/1.1`;
 const HTTP_UNAUTHORIZED = 401;
 
 interface Tokens {
@@ -40,11 +41,23 @@ function loadTokens(): Tokens {
 }
 
 const env = loadEnv();
-const ACCOUNT_ID = env.TIMELY_ACCOUNT_ID;
-let accessToken = loadTokens().access_token;
+let accessToken: string | undefined;
 
-if (!ACCOUNT_ID) {
-  throw new Error("Missing TIMELY_ACCOUNT_ID in .env. Run: bun auth.ts");
+/** Over HTTP every call runs as the person the login server signed in. */
+interface Caller {
+  token: string;
+  accountId: string;
+}
+const caller = new AsyncLocalStorage<Caller>();
+export const asCaller = <T>(who: Caller, fn: () => T): T => caller.run(who, fn);
+
+/** Local stdio use falls back to the one account in .env and .tokens.json. */
+export function currentAccountId(): string {
+  const id = caller.getStore()?.accountId ?? env.TIMELY_ACCOUNT_ID;
+  if (!id) {
+    throw new Error("Missing TIMELY_ACCOUNT_ID in .env. Run: bun auth.ts");
+  }
+  return id;
 }
 
 async function refreshToken(): Promise<string> {
@@ -74,7 +87,7 @@ async function refreshToken(): Promise<string> {
 export type Scope = "account" | "root";
 
 function buildUrl(path: string, query?: Record<string, unknown>, scope: Scope = "account"): string {
-  const prefix = scope === "root" ? TIMELY_BASE : `${TIMELY_BASE}/${ACCOUNT_ID}`;
+  const prefix = scope === "root" ? TIMELY_BASE : `${TIMELY_BASE}/${currentAccountId()}`;
   const url = new URL(`${prefix}${path}`);
   for (const [key, value] of Object.entries(query ?? {})) {
     if (value === undefined || value === null) {
@@ -106,11 +119,25 @@ export async function api(path: string, options: ApiOptions = {}): Promise<unkno
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
 
+  const who = caller.getStore();
+  if (who) {
+    // The login server renews people's tokens, so there is nothing to retry here.
+    const res = await send(who.token);
+    if (res.status === HTTP_UNAUTHORIZED) {
+      throw new Error("Timely refused your sign-in. Disconnect and connect the Timely connector again.");
+    }
+    return parse(res);
+  }
+
+  accessToken ??= loadTokens().access_token;
   let res = await send(accessToken);
   if (res.status === HTTP_UNAUTHORIZED) {
     res = await send(await refreshToken());
   }
+  return parse(res);
+}
 
+async function parse(res: Response): Promise<unknown> {
   if (!res.ok) {
     // A gateway error is a whole HTML page; the status says all of it.
     const body = await res.text();
@@ -120,4 +147,3 @@ export async function api(path: string, options: ApiOptions = {}): Promise<unkno
   return res.status === 204 ? { ok: true } : res.json();
 }
 
-export const accountId = ACCOUNT_ID;

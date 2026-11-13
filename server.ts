@@ -5,9 +5,9 @@ import { z } from "zod";
 import { fit, registerPaging } from "./paging.ts";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { api, accountId } from "./timely.ts";
+import { api, asCaller, currentAccountId } from "./timely.ts";
 
-const VERSION = "2.2.0";
+const VERSION = "3.0.0";
 const DEFAULT_PORT = 8450;
 const LOCAL_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 
@@ -153,7 +153,7 @@ server.tool(
   "The accounts the signed-in token can reach, and which one this server uses.",
   {},
   READ_ONLY,
-  async () => text({ account_id: accountId, accounts: await api("/accounts", { scope: "root" }) }),
+  async () => text({ account_id: currentAccountId(), accounts: await api("/accounts", { scope: "root" }) }),
 );
 
 server.tool(
@@ -161,7 +161,7 @@ server.tool(
   "Account settings: name, currency, week start, capacity and the default hour rate.",
   {},
   READ_ONLY,
-  async () => text(await api(`/accounts/${accountId}`, { scope: "root" })),
+  async () => text(await api(`/accounts/${currentAccountId()}`, { scope: "root" })),
 );
 
 server.tool(
@@ -989,6 +989,13 @@ async function serveHttp(host: string, port: number): Promise<void> {
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", async () => {
       try {
+        const token = req.headers["x-timely-token"] as string | undefined;
+        const accountId = req.headers["x-timely-account"] as string | undefined;
+        if (!token || !accountId) {
+          res.writeHead(401).end();
+          return;
+        }
+
         const raw = Buffer.concat(chunks).toString();
         const body = raw ? JSON.parse(raw) : undefined;
         const sessionId = req.headers["mcp-session-id"] as string | undefined;
@@ -999,7 +1006,7 @@ async function serveHttp(host: string, port: number): Promise<void> {
           return;
         }
 
-        await transport.handleRequest(req, res, body);
+        await asCaller({ token, accountId }, () => transport.handleRequest(req, res, body));
       } catch {
         if (!res.headersSent) {
           res.writeHead(500).end();
