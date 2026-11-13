@@ -73,7 +73,7 @@ A project charges in one of three ways, set with `rate_type`: `project` bills ev
 `timely_project_rates` puts the charge-out rate next to what each person costs, which is the difference the reports call profit:
 
 ```json
-{"user_id": 20991, "charged": 105, "costs": 87.17, "margin_per_hour": 17.83}
+{"user_id": 4242, "charged": 90, "costs": 72.5, "margin_per_hour": 17.5}
 ```
 
 If profit looks wrong everywhere, check `timely_get_user`: when `default_hour_rate` equals `internal_hour_rate` every hour breaks even by construction. `timely_update_user` sets them apart.
