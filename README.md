@@ -107,36 +107,36 @@ Claude.ai / Claude Code
         |
    nginx  127.0.0.1:8451
         |
-   auth-server.cjs  :8452    handles the login and the tokens
+   auth-server.cjs  :8452    Timely sign-in, tokens, whose call is whose
         |
    timely-mcp  :8450         the server itself, local only
         |
    api.timelyapp.com
 ```
 
-The MCP has no login of its own and refuses to listen on anything but the local machine, so everything reaching it has already passed the login. That login takes either an OAuth token, which is what Claude.ai negotiates, or a fixed token, which is quicker for Claude Code.
+The MCP has no login of its own and refuses to listen on anything but the local machine, so everything reaching it has already passed the login. Each person signs in with their own Timely account, and every call runs with their own Timely token, so Timely's own roles decide what they can see and change. Only members of one Timely account get in. Claude Code can use a fixed token instead, tied to one person.
 
 ## Setup
 
-Create an OAuth app at `https://app.timelyapp.com/<account_id>/oauth_applications` with redirect URI `http://localhost:3000/callback`, then:
+Create an OAuth app at `https://app.timelyapp.com/<account_id>/oauth_applications` with the callback `https://your-host/callback`. Then:
 
 ```bash
 git clone https://github.com/rollecode/timely-mcp-server.git
 cd timely-mcp-server
 bun install && npm install --omit=dev
 
-cp .env.example .env      # add TIMELY_CLIENT_ID and TIMELY_CLIENT_SECRET
-bun auth.ts               # opens the browser, writes .tokens.json
+mkdir -p ~/.config/timely-mcp && chmod 700 ~/.config/timely-mcp
+cat > ~/.config/timely-mcp/env <<'ENV'
+TIMELY_CLIENT_ID=...
+TIMELY_CLIENT_SECRET=...
+TIMELY_ACCOUNT_ID=...
+ENV
+chmod 600 ~/.config/timely-mcp/env
 ```
 
-For the remote setup, move the tokens somewhere the service can write and set a password:
+For Claude Code, add a fixed token, then sign in once through Claude.ai and set `STATIC_TOKEN_USER` to your Timely user id:
 
 ```bash
-mkdir -p ~/.config/timely-mcp && chmod 700 ~/.config/timely-mcp
-cp .tokens.json ~/.config/timely-mcp/tokens.json
-chmod 600 ~/.config/timely-mcp/tokens.json
-
-CONFIG_DIR=~/.config/timely-mcp node set-password.cjs 'your-password-here'
 openssl rand -hex 32 > ~/.config/timely-mcp/token
 chmod 600 ~/.config/timely-mcp/token
 ```
@@ -163,7 +163,7 @@ curl -o /dev/null -w '%{http_code}\n' -X POST https://your-host/mcp
 
 ## Connecting
 
-Claude.ai: Settings, Connectors, Add custom connector, `https://your-host/mcp`, client ID and secret blank.
+Claude.ai: Settings, Connectors, Add custom connector, `https://your-host/mcp`, client ID and secret blank. On a Team or Enterprise plan an owner adds it once, and each member connects with their own Timely login.
 
 Claude Code:
 
@@ -172,7 +172,7 @@ claude mcp add --transport http timely https://your-host/mcp \
   --header "Authorization: Bearer $(cat ~/.config/timely-mcp/token)" --scope user
 ```
 
-Without a server, Claude Code can run it directly over stdio:
+Without a server, Claude Code can run it directly over stdio with one person's tokens. Create an OAuth app with redirect URI `https://localhost:7890/callback`, put `TIMELY_CLIENT_ID` and `TIMELY_CLIENT_SECRET` in `.env`, run `bun auth.ts`, then:
 
 ```bash
 claude mcp add timely -- bun /path/to/timely-mcp-server/server.ts
@@ -184,15 +184,16 @@ claude mcp add timely -- bun /path/to/timely-mcp-server/server.ts
 | --- | --- |
 | `TIMELY_CLIENT_ID` | OAuth app client id |
 | `TIMELY_CLIENT_SECRET` | OAuth app client secret |
-| `TIMELY_ACCOUNT_ID` | Timely account the tools act on |
-| `TIMELY_TOKENS_PATH` | Where the refresh token lives |
+| `TIMELY_ACCOUNT_ID` | The Timely account whose members may sign in |
+| `STATIC_TOKEN_USER` | Timely user id the fixed token acts as |
 | `MCP_PUBLIC_URL` | Public address, used to advertise the icon |
 | `ISSUER` | Public origin of the login server |
 | `PORT` | Login server port, 8452 by default |
 | `UPSTREAM` | MCP server URL, `http://127.0.0.1:8450` by default |
-| `CONFIG_DIR` | Where the password, token and OAuth database live |
+| `CONFIG_DIR` | Where the env file, fixed token, encryption key and OAuth database live |
+| `TIMELY_TOKENS_PATH` | Stdio only: where one person's tokens live |
 
-The Timely access token refreshes itself when it expires; the refresh token is written back to `TIMELY_TOKENS_PATH`.
+People's Timely tokens are stored encrypted with the key in `CONFIG_DIR/key`, which is created on first start. If Timely ever starts sending token lifetimes, the login server renews tokens before they run out.
 
 ## Credits
 

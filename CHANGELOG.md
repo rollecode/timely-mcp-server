@@ -1,3 +1,8 @@
+### 3.0.0: 2026-11-13
+
+* Sign in with each person's own Timely account
+* Remove the shared password login
+
 ### 2.2.1: 2026-10-09
 
 * Filter `timely_report` by client through its projects
