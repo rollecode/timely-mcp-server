@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -273,4 +274,92 @@ test("a Timely sign-in cannot be replayed", async () => {
   expect((await fetch(`${ISSUER}/callback?code=code-alice&state=${state}`, { redirect: "manual" })).status).toBe(302);
   expect((await fetch(`${ISSUER}/callback?code=code-alice&state=${state}`, { redirect: "manual" })).status).toBe(400);
   expect((await fetch(`${ISSUER}/callback?code=code-alice&state=made-up`, { redirect: "manual" })).status).toBe(400);
+});
+
+test("a client hanging up closes the upstream stream too", async () => {
+  let upstreamClosed!: () => void;
+  const closed = new Promise<void>((resolve) => (upstreamClosed = resolve));
+  const upstream = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(": open\n\n");
+    req.socket.on("close", upstreamClosed);
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const authPort = port();
+  const auth = Bun.spawn(["node", "auth-server.cjs"], {
+    env: {
+      ...process.env,
+      PORT: String(authPort),
+      UPSTREAM: `http://127.0.0.1:${(upstream.address() as { port: number }).port}`,
+      ISSUER,
+      CONFIG_DIR: configDir,
+      TIMELY_BASE: `http://127.0.0.1:${timely.port}`,
+      TIMELY_CLIENT_ID: CLIENT_ID,
+      TIMELY_CLIENT_SECRET: CLIENT_SECRET,
+      TIMELY_ACCOUNT_ID: String(ACCOUNT),
+      STATIC_TOKEN_USER: "1",
+    },
+    stdout: "ignore",
+  });
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`http://127.0.0.1:${authPort}/healthz`).then((r) => r.ok, () => false)); i++) {
+      await Bun.sleep(100);
+    }
+    const abort = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${authPort}/mcp`, {
+      headers: { authorization: `Bearer ${STATIC_TOKEN}`, accept: "text/event-stream" },
+      signal: abort.signal,
+    });
+    await res.body!.getReader().read();
+    abort.abort();
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("upstream socket still open")), 2000));
+    await Promise.race([closed, timeout]);
+  } finally {
+    auth.kill();
+    upstream.close();
+  }
+});
+
+test("a session left idle is closed", async () => {
+  const mcpPort = port();
+  const server = Bun.spawn(["bun", "server.ts", "--transport", "http", "--port", String(mcpPort)], {
+    env: { ...process.env, SESSION_IDLE_MS: "200" },
+    stderr: "ignore",
+  });
+  try {
+    const url = `http://127.0.0.1:${mcpPort}/mcp`;
+    for (let i = 0; i < 50 && !(await fetch(url.replace("/mcp", "/")).then(() => true, () => false)); i++) {
+      await Bun.sleep(100);
+    }
+    const headers = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "x-timely-token": "tok-alice",
+      "x-timely-account": String(ACCOUNT),
+    };
+    const init = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+      }),
+    });
+    const session = init.headers.get("mcp-session-id")!;
+    await init.text();
+    expect(session).toBeTruthy();
+
+    await Bun.sleep(1500);
+    const ping = await fetch(url, {
+      method: "POST",
+      headers: { ...headers, "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    await ping.text();
+    expect(ping.status).toBe(404);
+  } finally {
+    server.kill();
+  }
 });

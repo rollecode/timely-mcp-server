@@ -1,3 +1,8 @@
+### 3.0.1: 2026-12-08
+
+* Fix leaked connections hanging the server
+* Close sessions left idle for 24 hours
+
 ### 3.0.0: 2026-11-13
 
 * Sign in with each person's own Timely account

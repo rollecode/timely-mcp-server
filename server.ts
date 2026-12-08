@@ -7,9 +7,13 @@ import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { api, asCaller, currentAccountId } from "./timely.ts";
 
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 const DEFAULT_PORT = 8450;
 const LOCAL_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+// Clients rarely end a session themselves, so an idle one is closed here or it
+// stays in memory for good.
+const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_MS) || 24 * 3600 * 1000;
 
 const PUBLIC_URL = (process.env.MCP_PUBLIC_URL ?? "").replace(/\/$/, "");
 const ICON_SIZES = [48, 96, 256];
@@ -961,12 +965,12 @@ async function serveHttp(host: string, port: number): Promise<void> {
     );
   }
 
-  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; seen: number }>();
 
   async function openSession(): Promise<StreamableHTTPServerTransport> {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (id: string) => sessions.set(id, transport),
+      onsessioninitialized: (id: string) => sessions.set(id, { transport, seen: Date.now() }),
     });
 
     transport.onclose = () => {
@@ -978,6 +982,15 @@ async function serveHttp(host: string, port: number): Promise<void> {
     await buildServer().connect(transport);
     return transport;
   }
+
+  setInterval(() => {
+    const cutoff = Date.now() - SESSION_IDLE_MS;
+    for (const { transport, seen } of sessions.values()) {
+      if (seen < cutoff) {
+        void transport.close();
+      }
+    }
+  }, Math.min(SESSION_IDLE_MS, 3600 * 1000)).unref();
 
   createServer((req, res) => {
     if (!req.url?.startsWith("/mcp")) {
@@ -999,7 +1012,11 @@ async function serveHttp(host: string, port: number): Promise<void> {
         const raw = Buffer.concat(chunks).toString();
         const body = raw ? JSON.parse(raw) : undefined;
         const sessionId = req.headers["mcp-session-id"] as string | undefined;
-        const transport = sessionId ? sessions.get(sessionId) : await openSession();
+        const session = sessionId ? sessions.get(sessionId) : undefined;
+        if (session) {
+          session.seen = Date.now();
+        }
+        const transport = sessionId ? session?.transport : await openSession();
 
         if (!transport) {
           res.writeHead(404).end();
