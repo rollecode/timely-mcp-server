@@ -104,21 +104,22 @@ afterAll(() => {
   rmSync(configDir, { recursive: true, force: true });
 });
 
-/** Walks the sign-in the way claude.ai does; Timely's own login page is skipped. */
-async function signIn(timelyCode: string): Promise<Response> {
+async function register(redirect: string, name?: string): Promise<string> {
   const client = await fetch(`${ISSUER}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+    body: JSON.stringify({ client_name: name, redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
   }).then((r) => r.json());
+  return client.client_id;
+}
 
-  const verifier = randomBytes(32).toString("base64url");
-  const challenge = createHash("sha256").update(verifier).digest("base64url");
+/** Opens the approval page the way a browser does. */
+async function openApproval(clientId: string, redirect: string, challenge: string) {
   const authorize = new URL(`${ISSUER}/authorize`);
   for (const [k, v] of Object.entries({
     response_type: "code",
-    client_id: client.client_id,
-    redirect_uri: REDIRECT,
+    client_id: clientId,
+    redirect_uri: redirect,
     code_challenge: challenge,
     code_challenge_method: "S256",
     state: "claude-state",
@@ -126,15 +127,49 @@ async function signIn(timelyCode: string): Promise<Response> {
     authorize.searchParams.set(k, v);
   }
 
-  const toTimely = new URL((await fetch(authorize, { redirect: "manual" })).headers.get("location")!);
+  const page = await fetch(authorize, { redirect: "manual" });
+  const html = await page.text();
+  const fields = [...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)];
+  return {
+    page,
+    html,
+    cookie: (page.headers.get("set-cookie") ?? "").split(";")[0],
+    form: Object.fromEntries(fields.map(([, name, value]) => [name, value])) as Record<string, string>,
+  };
+}
+
+function answer(form: Record<string, string>, cookie: string, decision: "allow" | "cancel") {
+  return fetch(`${ISSUER}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+    body: new URLSearchParams({ ...form, decision }),
+  });
+}
+
+async function stateAfterAllow(redirect = REDIRECT) {
+  const { form, cookie } = await openApproval(await register(redirect), redirect, "x");
+  const toTimely = new URL((await answer(form, cookie, "allow")).headers.get("location")!);
+  return { state: toTimely.searchParams.get("state")!, cookie };
+}
+
+function callback(timelyCode: string, state: string, cookie = "") {
+  return fetch(`${ISSUER}/callback?code=${timelyCode}&state=${state}`, { redirect: "manual", headers: { cookie } });
+}
+
+/** Walks the sign-in the way claude.ai does; Timely's own login page is skipped. */
+async function signIn(timelyCode: string): Promise<Response> {
+  const clientId = await register(REDIRECT);
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const { form, cookie } = await openApproval(clientId, REDIRECT, challenge);
+
+  const toTimely = new URL((await answer(form, cookie, "allow")).headers.get("location")!);
   expect(toTimely.pathname).toBe("/1.1/oauth/authorize");
   expect(toTimely.searchParams.get("client_id")).toBe(CLIENT_ID);
   expect(toTimely.searchParams.get("redirect_uri")).toBe(`${ISSUER}/callback`);
 
-  const back = await fetch(
-    `${ISSUER}/callback?code=${timelyCode}&state=${toTimely.searchParams.get("state")}`,
-    { redirect: "manual" },
-  );
+  const back = await callback(timelyCode, toTimely.searchParams.get("state")!, cookie);
   if (back.status !== 302) {
     return back;
   }
@@ -149,7 +184,7 @@ async function signIn(timelyCode: string): Promise<Response> {
       code: toClaude.searchParams.get("code")!,
       code_verifier: verifier,
       redirect_uri: REDIRECT,
-      client_id: client.client_id,
+      client_id: clientId,
     }),
   });
 }
@@ -264,16 +299,60 @@ test("Timely tokens are not stored in plain text", () => {
 });
 
 test("a Timely sign-in cannot be replayed", async () => {
-  const client = await fetch(`${ISSUER}/register`, {
+  const { state, cookie } = await stateAfterAllow();
+  expect((await callback("code-alice", state, cookie)).status).toBe(302);
+  expect((await callback("code-alice", state, cookie)).status).toBe(400);
+  expect((await callback("code-alice", "made-up", cookie)).status).toBe(400);
+});
+
+test("nobody is sent to Timely before seeing who asks and where access goes", async () => {
+  const redirect = "https://claude.ai@attacker.example/cb";
+  const { page, html } = await openApproval(await register(redirect, "<b>Claude</b>"), redirect, "x");
+  expect(page.status).toBe(200);
+  expect(page.headers.get("location")).toBeNull();
+  expect(page.headers.get("x-frame-options")).toBe("DENY");
+  expect(html).toContain("&lt;b&gt;Claude&lt;/b&gt;");
+  expect(html).not.toContain("<b>Claude</b>");
+  expect(html).toContain("<strong>attacker.example</strong>");
+});
+
+test("an approval counts only from the browser that saw the page", async () => {
+  const clientId = await register(REDIRECT);
+  const { form, cookie } = await openApproval(clientId, REDIRECT, "x");
+  const other = await openApproval(clientId, REDIRECT, "x");
+  expect((await answer(form, "", "allow")).status).toBe(403);
+  expect((await answer(form, other.cookie, "allow")).status).toBe(403);
+  expect((await answer({ ...form, code_challenge: "y" }, cookie, "allow")).status).toBe(403);
+  expect((await answer(form, cookie, "allow")).status).toBe(302);
+});
+
+test("a Timely link sent to somebody else gives no code", async () => {
+  const attacker = await stateAfterAllow("https://attacker.example/cb");
+  const withoutCookie = await callback("code-alice", attacker.state);
+  expect(withoutCookie.status).toBe(400);
+  expect(withoutCookie.headers.get("location")).toBeNull();
+
+  const again = await stateAfterAllow("https://attacker.example/cb");
+  const victim = await stateAfterAllow();
+  expect((await callback("code-alice", again.state, victim.cookie)).status).toBe(400);
+});
+
+test("cancel gives the client no code", async () => {
+  const { form, cookie } = await openApproval(await register(REDIRECT), REDIRECT, "x");
+  const back = new URL((await answer(form, cookie, "cancel")).headers.get("location")!);
+  expect(back.searchParams.get("error")).toBe("access_denied");
+  expect(back.searchParams.get("state")).toBe("claude-state");
+  expect(back.searchParams.get("code")).toBeNull();
+});
+
+test("a broken request does not reveal server paths", async () => {
+  const res = await fetch(`${ISSUER}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
-  }).then((r) => r.json());
-  const authorize = `${ISSUER}/authorize?response_type=code&client_id=${client.client_id}&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=x&code_challenge_method=S256`;
-  const state = new URL((await fetch(authorize, { redirect: "manual" })).headers.get("location")!).searchParams.get("state");
-  expect((await fetch(`${ISSUER}/callback?code=code-alice&state=${state}`, { redirect: "manual" })).status).toBe(302);
-  expect((await fetch(`${ISSUER}/callback?code=code-alice&state=${state}`, { redirect: "manual" })).status).toBe(400);
-  expect((await fetch(`${ISSUER}/callback?code=code-alice&state=made-up`, { redirect: "manual" })).status).toBe(400);
+    body: "{broken",
+  });
+  expect(res.status).toBe(400);
+  expect(await res.text()).not.toContain("node_modules");
 });
 
 test("a client hanging up closes the upstream stream too", async () => {

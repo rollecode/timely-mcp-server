@@ -114,7 +114,7 @@ Claude.ai / Claude Code
    api.timelyapp.com
 ```
 
-The MCP has no login of its own and refuses to listen on anything but the local machine, so everything reaching it has already passed the login. Each person signs in with their own Timely account, and every call runs with their own Timely token, so Timely's own roles decide what they can see and change. Only members of one Timely account get in. Claude Code can use a fixed token instead, tied to one person.
+The MCP has no login of its own and refuses to listen on anything but the local machine, so everything reaching it has already passed the login. A page first names the app that asks and the address its access goes to. Each person then signs in with their own Timely account, and every call runs with their own Timely token, so Timely's own roles decide what they can see and change. Only members of one Timely account get in. Claude Code can use a fixed token instead, tied to one person.
 
 ## Setup
 

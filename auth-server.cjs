@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const Database = require('better-sqlite3');
+const approval = require('./approval.cjs');
 
 const PORT = Number(process.env.PORT || 8452);
 const UPSTREAM = process.env.UPSTREAM || 'http://127.0.0.1:8450';
@@ -337,7 +338,9 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function messagePage(error) {
+const messagePage = (error) => page(`<p class="err">${escapeHtml(error)}</p>`);
+
+function page(body) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -358,13 +361,17 @@ function messagePage(error) {
   main{width:100%;max-width:20rem}
   img{display:block;width:40px;height:40px;margin-bottom:1.25rem}
   h1{font-size:1rem;font-weight:600;margin:0 0 .25rem}
+  p{margin:0 0 1rem;overflow-wrap:anywhere}
+  button{width:100%;margin-top:.5rem;padding:.5rem;border:1px solid var(--accent);border-radius:6px;
+         background:var(--accent);color:#150827;font:inherit;cursor:pointer}
+  button.quiet{background:transparent;border-color:var(--line);color:inherit}
   .err{color:#c0392b;margin:0}
   @media (prefers-color-scheme:dark){.err{color:#ff7a6b}}
 </style></head><body>
   <main>
       <img src="/icon.png" alt="">
       <h1>Timely</h1>
-      <p class="err">${escapeHtml(error)}</p>
+      ${body}
   </main>
 </body></html>`;
 }
@@ -383,20 +390,58 @@ function validateAuthRequest(q) {
   return null;
 }
 
-// The client's request waits here while the person signs in at Timely.
+const APPROVAL_FIELDS = ['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'resource', 'scope', 'state'];
+
 app.get('/authorize', (req, res) => {
+  approval.noFraming(res);
   const err = validateAuthRequest(req.query);
   // A bad client_id or redirect_uri must render here, never redirect - bouncing
   // an unvalidated redirect_uri back is the open-redirect the spec warns about.
   if (err) return res.status(400).type('html').send(messagePage(err));
 
-  const { client_id, redirect_uri, code_challenge, resource, scope, state } = req.query;
+  const browser = approval.rememberBrowser(req, res);
+  const fields = Object.fromEntries(APPROVAL_FIELDS.map((name) => [name, req.query[name]]));
+  fields.approval = approval.approvalToken(browser, req.query);
+  res.type('html').send(
+    page(
+      approval.approvalBody({
+        clientName: getClient(req.query.client_id).client_name,
+        redirectUri: req.query.redirect_uri,
+        fields,
+        escapeHtml,
+      })
+    )
+  );
+});
+
+function backToClient(res, { redirect_uri, state }, answer) {
+  const target = new URL(redirect_uri);
+  for (const [name, value] of Object.entries(answer)) target.searchParams.set(name, value);
+  if (state) target.searchParams.set('state', state);
+  res.redirect(302, target.toString());
+}
+
+// The client's request waits here while the person signs in at Timely.
+app.post('/authorize', (req, res) => {
+  approval.noFraming(res);
+  const params = req.body || {};
+  const err = validateAuthRequest(params);
+  if (err) return res.status(400).type('html').send(messagePage(err));
+
+  const browser = approval.readBrowser(req);
+  if (!approval.isApproved(browser, params)) {
+    return res.status(403).type('html').send(messagePage('This page has expired. Start again from Claude.'));
+  }
+  if (params.decision !== 'allow') return backToClient(res, params, { error: 'access_denied' });
+
+  const { client_id, redirect_uri, code_challenge, resource, scope, state } = params;
   const signIn = newSecret();
   db.prepare('INSERT INTO sign_ins (state, params, expires_at) VALUES (?,?,?)').run(
     hashToken(signIn),
-    JSON.stringify({ client_id, redirect_uri, code_challenge, resource, scope, state }),
+    JSON.stringify({ client_id, redirect_uri, code_challenge, resource, scope, state, browser: hashToken(browser) }),
     now() + SIGN_IN_TTL_S
   );
+  approval.rememberBrowser(req, res);
 
   const target = new URL(`${TIMELY_BASE}/1.1/oauth/authorize`);
   target.searchParams.set('response_type', 'code');
@@ -413,6 +458,13 @@ app.get('/callback', async (req, res) => {
   if (row) db.prepare('DELETE FROM sign_ins WHERE state = ?').run(hashToken(signIn));
   if (!row || row.expires_at < now()) {
     return res.status(400).type('html').send(messagePage('This sign-in has expired. Start again from Claude.'));
+  }
+  // Only the browser that pressed Allow may finish, or a Timely link sent to
+  // somebody else would sign them in for the sender.
+  const p = JSON.parse(row.params);
+  const browser = approval.readBrowser(req);
+  if (!browser || hashToken(browser) !== p.browser) {
+    return res.status(400).type('html').send(messagePage('This sign-in was started in another browser. Start again from Claude.'));
   }
   if (!req.query.code) {
     return res.status(400).type('html').send(messagePage('Timely did not approve the sign-in.'));
@@ -436,7 +488,6 @@ app.get('/callback', async (req, res) => {
     return res.status(502).type('html').send(messagePage('Timely sign-in failed. Try again.'));
   }
 
-  const p = JSON.parse(row.params);
   const code = newSecret();
   db.prepare(
     'INSERT INTO codes (code, client_id, redirect_uri, code_challenge, resource, scope, user_id, expires_at) VALUES (?,?,?,?,?,?,?,?)'
@@ -452,10 +503,7 @@ app.get('/callback', async (req, res) => {
   );
   console.log(`signed in: Timely user ${user.id}`);
 
-  const target = new URL(p.redirect_uri);
-  target.searchParams.set('code', code);
-  if (p.state) target.searchParams.set('state', p.state);
-  res.redirect(302, target.toString());
+  backToClient(res, p, { code });
 });
 
 // --- token -----------------------------------------------------------------
@@ -807,6 +855,14 @@ app.get('/', (_req, res) => {
 app.use((_req, res) => {
   res.set('Cache-Control', 'no-store');
   res.status(404).json({ error: 'not_found' });
+});
+
+// Express's own handler prints the stack, with file paths, to whoever asked.
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({ error: status >= 500 ? 'server_error' : 'invalid_request' });
 });
 
 app.listen(PORT, '127.0.0.1', () => {

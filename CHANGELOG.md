@@ -1,3 +1,9 @@
+### 3.0.2: 2026-12-25
+
+* Ask before giving an app access to Timely
+* Refuse a sign-in started in another browser
+* Hide server paths from error replies
+
 ### 3.0.1: 2026-12-08
 
 * Fix leaked connections hanging the server
